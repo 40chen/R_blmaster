@@ -3,9 +3,13 @@
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 【教学导读】写给第一次读这份代码的你
-#   本版为「教学注释版」：相对基线提交 20db8ad（= R_blmaster_v1.0.6.zip 正典源码，
-#   __init__.py md5 14fcee83…）【只增注释与 docstring，零逻辑改动】；
-#   需要纯净版时 checkout 基线提交即可逐行对照。
+#   历史：基线提交 20db8ad = R_blmaster_v1.0.6.zip 正典源码（__init__.py
+#   md5 14fcee83…）；其上的 e4b9bd9 为「教学注释版」，只增注释与 docstring、
+#   零逻辑改动（剔除 docstring 后 AST 逐节点等价可验）。
+#   v1.0.7 起在注释版基础上开始有实质功能改动：
+#     · Exoside 适配层：参数映射 / 副本保护 / 异步完成校验 / 失败回退 Quadriflow；
+#     · 两个 selftest 可移植化（不再依赖开发机路径）。
+#   想要纯净的 v1.0.6 行为，请 checkout 基线 20db8ad 逐行对照。
 #
 # 这份文件是什么
 #   一个 Blender 4.2+ 扩展（旧称插件），三大能力板块：
@@ -71,7 +75,7 @@
 bl_info = {
     "name": "R_blmaster",
     "author": "ERDCX",
-    "version": (1, 0, 6),
+    "version": (1, 0, 7),
     "blender": (4, 2, 0),
     "location": "3D视图 > 侧栏 > R_blmaster",
     "description": "程序化材质、动态特效、四边面重拓扑与 STEP 导入导出",
@@ -1830,7 +1834,7 @@ class MFX_Preferences(PropertyGroup):
     audio_gain: FloatProperty(name="音频增益", min=0.01, max=100.0, default=12.0, update=update_audio_gain_live)
     audio_key_step: IntProperty(name="采样帧间隔", min=1, max=12, default=2,
                                 description="每隔多少帧建立一个音频强度关键帧；数值越小曲线越细，关键帧越多（重新添加特效后生效）")
-    model_target_faces: IntProperty(name="重构目标面数", description="Quadriflow 尝试接近该四边面数；实际输出会因模型形状略有偏差", min=4, max=500000, default=4000)
+    model_target_faces: IntProperty(name="重构目标面数", description="Quadriflow / Exoside 两个通道共用的目标四边面数；实际输出会因模型形状略有偏差", min=4, max=500000, default=4000)
     model_preserve_sharp: BoolProperty(name="保留锐边", default=True)
     model_preserve_boundary: BoolProperty(name="保留开放边界", default=True)
     model_preserve_attributes: BoolProperty(name="重投影 UV / 属性", default=True)
@@ -4938,17 +4942,102 @@ class MFX_OT_import_model(Operator, ImportHelper):
         return {'FINISHED'}
 
 
-def _exoside_available():
-    """探测已安装的 Exoside QuadRemesher（正版引擎桥接，实时探测不缓存）。
+# 常见发行版 / 汉化版的算子名并不统一：优先已知 id，再动态扫描命名空间兜底。
+# 只依赖用户自行合法安装的插件所公开的算子，不捆绑引擎、不触碰授权。
+_EXOSIDE_OP_NAMESPACES = ("qremesher", "quadremesher")
+_EXOSIDE_OP_CANDIDATES = (
+    "qremesher.remesh",
+    "qremesher.remesh_it",
+    "quadremesher.remesh",
+    "quadremesher.remesh_it",
+)
 
-    bpy.ops 是动态代理，仅凭 hasattr 会把不存在的算子误判为真；
+
+def _exoside_op_registered(path):
+    """bpy.ops 是动态代理，仅凭 hasattr / getattr 会把不存在的算子误判为真；
     必须以 get_rna_type() 能取到真实 RNA 定义为准。"""
     try:
-        if not hasattr(bpy.ops.qremesher, "remesh"):
-            return False
-        return bpy.ops.qremesher.remesh.get_rna_type() is not None
+        namespace, name = path.split(".", 1)
+        return getattr(getattr(bpy.ops, namespace), name).get_rna_type() is not None
     except Exception:
         return False
+
+
+def _exoside_remesh_op():
+    """返回可用的 Exoside 重拓扑算子路径（如 "qremesher.remesh"），没有则 None。
+
+    实时探测不缓存：卸载插件后按钮应立刻消失。多版本兼容靠「已知 id 优先 +
+    dir() 扫描名字含 remesh 的算子」，不写死单一 bl_idname。"""
+    candidates = list(_EXOSIDE_OP_CANDIDATES)
+    for namespace in _EXOSIDE_OP_NAMESPACES:
+        try:
+            module = getattr(bpy.ops, namespace)
+            for name in dir(module):
+                if not name.startswith("_") and "remesh" in name.lower():
+                    path = f"{namespace}.{name}"
+                    if path not in candidates:
+                        candidates.append(path)
+        except Exception:
+            continue
+    for path in candidates:
+        if _exoside_op_registered(path):
+            return path
+    return None
+
+
+def _exoside_available():
+    """探测已安装的 Exoside QuadRemesher（正版引擎桥接，实时探测不缓存）。"""
+    return _exoside_remesh_op() is not None
+
+
+def _call_exoside_remesh(path):
+    namespace, name = path.split(".", 1)
+    return getattr(getattr(bpy.ops, namespace), name)()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [模型 CAD] Exoside 适配层（v1.0.7）
+#   合规边界：只探测并调用【用户自行合法安装】的插件所公开的 bpy.ops 算子，
+#   不含、不捆绑、不下载任何商业引擎二进制，也不参与其授权流程。
+#   对方算子是 modal 异步作业，完成时会隐藏输入对象并导入新对象，因此：
+#     ① 先建副本作为输入，原模型始终不动（与面板「保留原模型」承诺一致）；
+#     ② 面板参数映射到 scene.qremesher，同步调用结束后在 finally 恢复；
+#     ③ modal 轮询新网格出现 + 四边面占比校验，超时/失败自动回退 Quadriflow。
+
+def _exoside_apply_settings(context, props):
+    """把面板参数写入已安装插件的 Scene 属性组，返回 (group, 原值字典)。
+
+    不同版本属性名可能不同，逐项 hasattr 保护；读不到属性组不算错误，
+    只表示该版本不提供可调参数，引擎仍可按自身默认值执行。"""
+    group = getattr(context.scene, "qremesher", None)
+    if group is None:
+        return None, {}
+    mapping = (
+        ("target_count", max(1, int(props.model_target_faces))),
+        ("autodetect_hard_edges", bool(props.model_preserve_sharp)),
+    )
+    backup = {}
+    for name, value in mapping:
+        if not hasattr(group, name):
+            continue
+        try:
+            backup[name] = getattr(group, name)
+            setattr(group, name, value)
+        except Exception:
+            backup.pop(name, None)
+    return group, backup
+
+
+def _exoside_restore_settings(group, backup):
+    """恢复用户原有设置，避免一次重构悄悄改掉 QuadRemesher 面板的默认值。"""
+    if group is None:
+        return
+    for name, value in (backup or {}).items():
+        try:
+            if hasattr(group, name):
+                setattr(group, name, value)
+        except Exception:
+            pass
 
 
 class MFX_OT_quad_remesh(Operator):
@@ -5085,30 +5174,171 @@ class MFX_OT_quad_remesh(Operator):
 class MFX_OT_quad_remesh_exoside(Operator):
     bl_idname = "mfx.quad_remesh_exoside"
     bl_label = "用 Exoside 引擎重构"
-    bl_description = "调用已安装的 Exoside QuadRemesher 执行四边面重构；引擎异步执行，结果出现前请稍候"
+    bl_description = ("调用已安装的 Exoside QuadRemesher 重构四边面；先复制副本保留原模型，"
+                      "异步完成后自动校验结果，失败回退 Quadriflow")
+
+    _poll_interval = 0.5
+    _timeout = 240.0
 
     @classmethod
     def poll(cls, context):
         return bool(context.object and context.object.type == "MESH") and _exoside_available()
 
+    def _remove_object(self, obj):
+        """删除本次产生的临时副本 / 失败产物，连同零用户的网格数据一起清理。"""
+        if obj is None:
+            return
+        try:
+            mesh = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if mesh is not None and mesh.users == 0:
+                bpy.data.meshes.remove(mesh)
+        except Exception:
+            pass
+
+    def _engine_finished(self):
+        """对方插件完成时会 hide_set(True) 输入对象，以此辅助判断引擎已结束。
+
+        取不到隐藏状态（版本差异 / 受限上下文）时保守返回 False，交由
+        「结果网格四边面占比」主判据与超时兜底，不把仍在运行的作业误判为完成。"""
+        input_obj = bpy.data.objects.get(self._input_name)
+        if input_obj is None:
+            return True
+        try:
+            return bool(input_obj.hide_get())
+        except Exception:
+            return False
+
     def execute(self, context):
+        import time
         source = context.object
         if source.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
-        if not hasattr(context.scene, "qremesher"):
-            self.report({'ERROR'}, "Exoside QuadRemesher 未完成注册；请先在偏好设置中启用该插件")
+        op_path = _exoside_remesh_op()
+        if op_path is None:
+            self.report({'ERROR'}, "未检测到已注册的 Exoside QuadRemesher；请先在偏好设置中启用正版插件")
             return {'CANCELLED'}
-        # 收紧选区到单一活动网格：Exoside 对多选会自动 join、对非网格会 convert，均属破坏性副作用
-        bpy.ops.object.select_all(action="DESELECT")
-        source.select_set(True)
-        context.view_layer.objects.active = source
+
+        # ① 建立输入副本：对方插件会隐藏输入对象并导入结果，
+        #    直接传原对象会破坏面板「活动网格会保留；结果生成独立副本」的承诺。
+        working = None
         try:
-            bpy.ops.qremesher.remesh()
+            depsgraph = context.evaluated_depsgraph_get()
+            evaluated = source.evaluated_get(depsgraph)
+            mesh = bpy.data.meshes.new_from_object(
+                evaluated, preserve_all_data_layers=True, depsgraph=depsgraph)
+            if not mesh or not mesh.vertices or not mesh.polygons:
+                if mesh is not None and mesh.users == 0:
+                    bpy.data.meshes.remove(mesh)
+                raise RuntimeError("评估后的网格为空")
+            mesh.name = f"{source.name} · Exoside Input"
+            working = bpy.data.objects.new(f"{source.name} · Exoside 输入", mesh)
+            for collection in (list(source.users_collection) or [context.collection]):
+                collection.objects.link(working)
+            working.matrix_world = source.matrix_world.copy()
         except Exception as exc:
+            self._remove_object(working)
+            self.report({'ERROR'}, f"建立重构副本失败：{exc}")
+            return {'CANCELLED'}
+
+        # 收紧选区到副本：Exoside 对多选会自动 join、对非网格会 convert，均属破坏性副作用
+        bpy.ops.object.select_all(action="DESELECT")
+        working.select_set(True)
+        context.view_layer.objects.active = working
+
+        # ② 参数映射：对方算子在 execute 阶段同步读取属性并写出设置文件，
+        #    所以调用返回后即可在 finally 恢复用户原有设置。
+        group, backup = _exoside_apply_settings(context, context.scene.mfx_props)
+        self._before = set(bpy.data.objects.keys())
+        self._input_name = working.name
+        self._source_name = source.name
+        self._started = time.monotonic()
+        self._next_check = 0.0
+        try:
+            op_result = _call_exoside_remesh(op_path)
+            if "CANCELLED" in op_result:
+                raise RuntimeError("引擎算子返回 CANCELLED")
+            # 未进入 modal 常见于「首次需下载引擎」或启动前校验失败：
+            # 这类情况不会有异步结果，用短超时快速回退，不让用户干等数分钟。
+            self._engine_modal = "RUNNING_MODAL" in op_result
+        except Exception as exc:
+            self._remove_object(working)
             self.report({'ERROR'}, f"Exoside 引擎启动失败：{exc}")
             return {'CANCELLED'}
-        self.report({'INFO'}, "Exoside 引擎已启动（异步执行）；引擎完成时会自行选中结果对象（首次使用若需下载引擎，按其提示再次点击）")
-        return {'FINISHED'}
+        finally:
+            _exoside_restore_settings(group, backup)
+
+        # ③ 对方是 modal 异步作业：这里再挂一个自己的 modal 等待真实结果
+        context.window_manager.modal_handler_add(self)
+        self.report({'INFO'}, "Exoside 重构已启动：原模型已保留，正在等待异步结果")
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        import time
+        now = time.monotonic()
+        if now < self._next_check:
+            return {'PASS_THROUGH'}
+        self._next_check = now + self._poll_interval
+        elapsed = now - self._started
+        finished = self._engine_finished()
+
+        # 主判据：出现新的网格且四边面占比达标。不依赖对方是否隐藏输入对象，
+        # 因此不同发行版 / 汉化版都能正确收尾。
+        new_objects = [o for o in bpy.data.objects
+                       if o.name not in self._before and o.type == "MESH"]
+        if new_objects:
+            best, best_ratio = None, 0.0
+            for obj in new_objects:
+                total = len(obj.data.polygons)
+                if not total:
+                    continue
+                ratio = sum(1 for p in obj.data.polygons if len(p.vertices) == 4) / total
+                if ratio > best_ratio:
+                    best, best_ratio = obj, ratio
+            if best is not None and best_ratio >= 0.5:
+                total = len(best.data.polygons)
+                quads = sum(1 for p in best.data.polygons if len(p.vertices) == 4)
+                for obj in new_objects:
+                    if obj is not best:
+                        self._remove_object(obj)
+                self._remove_object(bpy.data.objects.get(self._input_name))
+                self.report({'INFO'},
+                            f"Exoside 重构完成：{total} 面（四边面 {quads}，占比 {best_ratio:.0%}）；原模型已保留")
+                return {'FINISHED'}
+            if finished and elapsed > 2.0:
+                for obj in new_objects:
+                    self._remove_object(obj)
+                return self._fallback(context, "引擎输出未包含有效四边面")
+
+        # 引擎已明确结束却没有导入任何结果：留 2 秒宽限避免导入时序竞态
+        if finished and elapsed > 2.0 and not new_objects:
+            return self._fallback(context, "引擎已结束但未生成结果网格")
+        limit = self._timeout if getattr(self, "_engine_modal", False) else 10.0
+        if elapsed > limit:
+            return self._fallback(context, "等待引擎结果超时（首次使用若需下载引擎，请按其提示重试）")
+        return {'PASS_THROUGH'}
+
+    def _fallback(self, context, reason):
+        """清理临时产物，切回原模型并自动回退到自研 Quadriflow 通道。"""
+        self._remove_object(bpy.data.objects.get(self._input_name))
+        source = bpy.data.objects.get(self._source_name)
+        if source is None:
+            self.report({'ERROR'}, f"{reason}；原模型不可用，未执行回退")
+            return {'CANCELLED'}
+        try:
+            bpy.ops.object.select_all(action="DESELECT")
+            source.select_set(True)
+            context.view_layer.objects.active = source
+            bpy.ops.mfx.quad_remesh()
+            self.report({'WARNING'}, f"{reason}；已自动回退 Quadriflow 通道")
+            return {'FINISHED'}
+        except Exception as exc:
+            self.report({'ERROR'}, f"{reason}；Quadriflow 回退失败：{exc}")
+            return {'CANCELLED'}
+
+    def cancel(self, context):
+        # 引擎仍在异步执行时不删输入副本，避免打断对方作业；由其自然结束
+        return None
 
 
 class MFX_OT_export_model_mesh(Operator):
@@ -6471,7 +6701,10 @@ class MFX_PT_model(Panel):
         if _exoside_available():
             box.label(text="检测到 Exoside QuadRemesher 引擎", icon="CHECKMARK")
             box.operator("mfx.quad_remesh_exoside", text="用 Exoside 引擎重构", icon="MOD_REMESH")
-        box.label(text="结果面数接近目标值，算法不保证精确相等。", icon="INFO")
+        else:
+            box.label(text="未检测到正版 Exoside 引擎；可直接使用 Quadriflow", icon="INFO")
+        box.label(text="目标面数两个通道共用；结果面数不保证精确相等。", icon="INFO")
+        box.label(text="引擎失败或超时会自动回退 Quadriflow。", icon="INFO")
         box.prop(props, "model_preserve_sharp")
         box.prop(props, "model_preserve_boundary")
         box.prop(props, "model_preserve_attributes")
