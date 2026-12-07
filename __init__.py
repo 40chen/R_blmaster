@@ -6334,6 +6334,7 @@ class MFX_PT_material(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "R_blmaster"
+    bl_options = {'DEFAULT_CLOSED'}
     def draw(self, context):
         layout = self.layout
         p = context.scene.mfx_props
@@ -6472,6 +6473,7 @@ class MFX_PT_effects(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "R_blmaster"
+    bl_options = {'DEFAULT_CLOSED'}
     def draw(self, context):
         layout = self.layout
         p = context.scene.mfx_props
@@ -6681,6 +6683,7 @@ class MFX_PT_model(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "R_blmaster"
+    bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
         layout = self.layout
